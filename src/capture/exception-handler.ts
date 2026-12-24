@@ -35,6 +35,28 @@ export interface ExceptionCapture {
   capturedAt: string;
 }
 
+/** Makes an Error from anything that code can throw. */
+export function toError(value: unknown): Error {
+  if (value instanceof Error) return value;
+  let text: string;
+  try {
+    text = typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value);
+  } catch {
+    text = String(value);
+  }
+  return new Error(text);
+}
+
+function causesOf(error: Error): Record<string, unknown> {
+  const causes: string[] = [];
+  let current = (error as { cause?: unknown }).cause;
+  while (current !== undefined && current !== null && causes.length < 5) {
+    causes.push(current instanceof Error ? `${current.name}: ${current.message}` : String(current));
+    current = (current as { cause?: unknown }).cause;
+  }
+  return causes.length > 0 ? { causes } : {};
+}
+
 // Forward declaration for InspectorManager to avoid circular dependency
 interface InspectorManagerLike {
   getLastExceptionData(): { localVariables: Record<string, CapturedVariable> } | null;
@@ -47,13 +69,34 @@ interface InspectorManagerLike {
  * Handles exception capture and reporting.
  */
 export class ExceptionHandler {
+  private pending = new Set<Promise<void>>();
   private config: AgentConfig;
   private connection: BackendConnection;
   private installed = false;
   private inspectorManager: InspectorManagerLike | null = null;
 
-  private originalUncaughtException?: NodeJS.UncaughtExceptionListener;
-  private originalUnhandledRejection?: NodeJS.UnhandledRejectionListener;
+  private onUncaughtException = (error: unknown, origin: NodeJS.UncaughtExceptionOrigin): void => {
+    // With another listener, the program decides what happens next. Without one, Node.js would end it.
+    const last = process.listenerCount('uncaughtException') === 1;
+    if (last) {
+      console.error('Uncaught exception:', error);
+    }
+    this.handleUncaughtException(toError(error), origin)
+      .then(() => this.connection.flush())
+      .catch(() => undefined)
+      .then(() => {
+        if (last) {
+          process.exit(1);
+        }
+      });
+  };
+
+  private onUnhandledRejection = (reason: unknown): void => {
+    if (process.listenerCount('unhandledRejection') === 1) {
+      console.error('Unhandled promise rejection:', reason);
+    }
+    this.handleUnhandledRejection(toError(reason)).catch(() => undefined);
+  };
 
   constructor(config: AgentConfig, connection: BackendConnection) {
     this.config = config;
@@ -75,28 +118,8 @@ export class ExceptionHandler {
       return;
     }
 
-    // Capture uncaught exceptions
-    this.originalUncaughtException = process.listeners('uncaughtException')[0] as NodeJS.UncaughtExceptionListener;
-    process.on('uncaughtException', (error: Error, origin: NodeJS.UncaughtExceptionOrigin) => {
-      this.handleUncaughtException(error, origin);
-      // Re-throw to maintain default behavior
-      if (this.originalUncaughtException) {
-        this.originalUncaughtException(error, origin);
-      } else {
-        // Default behavior: exit after brief delay to allow message send
-        console.error('Uncaught exception:', error);
-        setTimeout(() => process.exit(1), 500);
-      }
-    });
-
-    // Capture unhandled promise rejections
-    this.originalUnhandledRejection = process.listeners('unhandledRejection')[0] as NodeJS.UnhandledRejectionListener;
-    process.on('unhandledRejection', (reason: unknown, promise: Promise<unknown>) => {
-      this.handleUnhandledRejection(reason, promise);
-      if (this.originalUnhandledRejection) {
-        this.originalUnhandledRejection(reason, promise);
-      }
-    });
+    process.on('uncaughtException', this.onUncaughtException);
+    process.on('unhandledRejection', this.onUnhandledRejection);
 
     this.installed = true;
 
@@ -113,16 +136,9 @@ export class ExceptionHandler {
       return;
     }
 
-    process.removeAllListeners('uncaughtException');
-    process.removeAllListeners('unhandledRejection');
-
-    if (this.originalUncaughtException) {
-      process.on('uncaughtException', this.originalUncaughtException);
-    }
-
-    if (this.originalUnhandledRejection) {
-      process.on('unhandledRejection', this.originalUnhandledRejection);
-    }
+    // Only our own listeners. The program keeps its listeners.
+    process.off('uncaughtException', this.onUncaughtException);
+    process.off('unhandledRejection', this.onUnhandledRejection);
 
     this.installed = false;
   }
@@ -131,7 +147,19 @@ export class ExceptionHandler {
    * Manually capture an exception.
    * For caught exceptions, we look up cached local variables from the inspector.
    */
-  async capture(error: Error, context?: Record<string, unknown>): Promise<void> {
+  capture(thrown: unknown, context?: Record<string, unknown>): Promise<void> {
+    const work = this.captureNow(thrown, context).catch(() => {}).then(() => { this.pending.delete(work); });
+    this.pending.add(work);
+    return work;
+  }
+
+  /** Waits for captures that still read local variables. They are not in the send queue yet. */
+  async settled(): Promise<void> {
+    await Promise.all(this.pending);
+  }
+
+  private async captureNow(thrown: unknown, context?: Record<string, unknown>): Promise<void> {
+    const error = toError(thrown);
     if (!this.config.shouldSample()) {
       return;
     }
@@ -173,12 +201,11 @@ export class ExceptionHandler {
     this.connection.sendException(capture);
   }
 
-  private async handleUnhandledRejection(reason: unknown, promise: Promise<unknown>): Promise<void> {
+  private async handleUnhandledRejection(error: Error): Promise<void> {
     if (!this.config.shouldSample()) {
       return;
     }
 
-    const error = reason instanceof Error ? reason : new Error(String(reason));
     const capture = this.createCapture(error, { type: 'unhandledRejection' });
 
     // Try to get cached locals from inspector
@@ -221,6 +248,7 @@ export class ExceptionHandler {
       context: {
         ...this.config.getCustomContext(),
         ...context,
+        ...causesOf(error),
         user: this.config.getUser()
       },
       capturedAt: new Date().toISOString()

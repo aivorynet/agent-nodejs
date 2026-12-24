@@ -2,6 +2,10 @@ import WebSocket from 'ws';
 import { EventEmitter } from 'events';
 import { AgentConfig } from '../config';
 import { ExceptionCapture } from '../capture/exception-handler';
+import { scrub, scrubText } from '../scrub';
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+export const AGENT_VERSION: string = require('../../package.json').version;
 
 interface Message {
   type: string;
@@ -30,10 +34,10 @@ export class BackendConnection extends EventEmitter {
   private connected = false;
   private authenticated = false;
   private reconnectAttempts = 0;
-  private maxReconnectAttempts = 10;
+  private stopped = false;
   private reconnectDelay = 1000;
   private heartbeatInterval: NodeJS.Timeout | null = null;
-  private messageQueue: string[] = [];
+  private messageQueue: { key: string; json: string }[] = [];
 
   constructor(config: AgentConfig) {
     super();
@@ -60,7 +64,8 @@ export class BackendConnection extends EventEmitter {
           console.log('[AIVory Monitor] WebSocket connected');
         }
         this.connected = true;
-        this.reconnectAttempts = 0;
+        // The agent must not keep a program alive that has nothing more to do.
+        (this.ws as unknown as { _socket?: { unref(): void } })._socket?.unref();
         this.authenticate();
       });
 
@@ -96,6 +101,7 @@ export class BackendConnection extends EventEmitter {
    * Disconnects from the backend.
    */
   disconnect(): void {
+    this.stopped = true;
     this.stopHeartbeat();
 
     if (this.ws) {
@@ -108,12 +114,26 @@ export class BackendConnection extends EventEmitter {
   }
 
   /**
+   * Waits until each queued message is sent. Resolves to false when the time is over first.
+   */
+  async flush(timeoutMs = 3000): Promise<boolean> {
+    const end = Date.now() + timeoutMs;
+    while (this.messageQueue.length > 0 || (this.ws?.bufferedAmount ?? 0) > 0) {
+      if (this.stopped || Date.now() >= end) {
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return true;
+  }
+
+  /**
    * Sends an exception capture to the backend.
    */
   sendException(capture: ExceptionCapture): void {
     const payload: Record<string, unknown> = {
       exception_type: capture.exceptionType,
-      message: capture.message,
+      message: scrubText(capture.message),
       fingerprint: capture.fingerprint,
       stack_trace: capture.stackTrace.map(frame => ({
         class_name: frame.className,
@@ -125,8 +145,8 @@ export class BackendConnection extends EventEmitter {
         is_native: frame.isNative,
         source_available: frame.sourceAvailable
       })),
-      local_variables: capture.localVariables,
-      context: capture.context,
+      local_variables: scrub(capture.localVariables),
+      context: scrub(capture.context),
       captured_at: capture.capturedAt,
       agent_id: this.config.agentId,
       environment: this.config.environment,
@@ -171,17 +191,27 @@ export class BackendConnection extends EventEmitter {
         console.log(`[AIVory Monitor] Sent ${type} message`);
       }
     } else {
-      // Queue message for later
-      this.messageQueue.push(json);
+      this.enqueue(type, payload, json);
       if (this.config.debug) {
         console.log(`[AIVory Monitor] Queued ${type} message (queue size: ${this.messageQueue.length})`);
       }
-
-      // Limit queue size
-      if (this.messageQueue.length > 100) {
-        this.messageQueue.shift();
-      }
     }
+  }
+
+  /** Keeps at most 100 messages. In a full queue a repeat goes first, so a flood of one error hides no other error. */
+  private enqueue(type: string, payload: unknown, json: string): void {
+    const error = payload as { exception_type?: string; stack_trace?: { file_path?: string; line_number?: number }[] };
+    const place = error.stack_trace?.[0];
+    const key = JSON.stringify([type, error.exception_type, place?.file_path, place?.line_number]);
+    if (this.messageQueue.length >= 100) {
+      const seen = new Map<string, number>();
+      this.messageQueue.forEach((m) => seen.set(m.key, (seen.get(m.key) ?? 0) + 1));
+      if (seen.has(key)) {
+        return;
+      }
+      this.messageQueue.splice(Math.max(0, this.messageQueue.findIndex((m) => seen.get(m.key)! > 1)), 1);
+    }
+    this.messageQueue.push({ key, json });
   }
 
   private authenticate(): void {
@@ -190,7 +220,7 @@ export class BackendConnection extends EventEmitter {
       agent_id: this.config.agentId,
       hostname: this.config.hostname,
       environment: this.config.environment,
-      agent_version: '1.0.2',
+      agent_version: AGENT_VERSION,
       ...this.config.getRuntimeInfo()
     };
 
@@ -226,6 +256,8 @@ export class BackendConnection extends EventEmitter {
         case 'error':
           this.handleError(message.payload);
           break;
+        case 'heartbeat_ack':
+          break;
         case 'set_breakpoint':
           this.handleSetBreakpoint(message.payload);
           break;
@@ -246,14 +278,12 @@ export class BackendConnection extends EventEmitter {
 
   private handleRegistered(): void {
     this.authenticated = true;
+    this.reconnectAttempts = 0;
     this.startHeartbeat();
 
     // Send queued messages
-    while (this.messageQueue.length > 0) {
-      const msg = this.messageQueue.shift();
-      if (msg && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(msg);
-      }
+    while (this.messageQueue.length > 0 && this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(this.messageQueue.shift()!.json);
     }
 
     if (this.config.debug) {
@@ -266,7 +296,6 @@ export class BackendConnection extends EventEmitter {
 
     if (payload.code === 'auth_error' || payload.code === 'invalid_api_key') {
       console.error('[AIVory Monitor] Authentication failed, disabling reconnect');
-      this.maxReconnectAttempts = 0;
       this.disconnect();
     }
   }
@@ -290,6 +319,7 @@ export class BackendConnection extends EventEmitter {
         agent_id: this.config.agentId
       });
     }, 30000);
+    this.heartbeatInterval.unref();
   }
 
   private stopHeartbeat(): void {
@@ -300,13 +330,13 @@ export class BackendConnection extends EventEmitter {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error('[AIVory Monitor] Max reconnect attempts reached');
+    // No limit: an agent that gives up during an outage stays silent until the next restart.
+    if (this.stopped) {
       return;
     }
 
     this.reconnectAttempts++;
-    const delay = Math.min(this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1), 60000);
+    const delay = Math.min(this.reconnectDelay * Math.pow(2, Math.min(this.reconnectAttempts - 1, 6)), 60000);
 
     if (this.config.debug) {
       console.log(`[AIVory Monitor] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
@@ -314,7 +344,7 @@ export class BackendConnection extends EventEmitter {
 
     setTimeout(() => {
       this.connect();
-    }, delay);
+    }, delay).unref();
   }
 
   isConnected(): boolean {

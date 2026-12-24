@@ -6,7 +6,7 @@
 const monitor = require('./dist');
 
 monitor.init({
-  apiKey: 'aiv_mon_b590be45f3c64b07bf76ec93',
+  apiKey: process.env.AIVORY_API_KEY,
   backendUrl: 'ws://localhost:8080/ws/monitor/agent',
   environment: 'development',
   debug: true

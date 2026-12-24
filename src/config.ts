@@ -79,7 +79,7 @@ export class AgentConfig {
     console.log(`[AIVory Monitor] Backend URL: ${this.backendUrl}`);
     this.environment = options.environment || process.env.AIVORY_ENVIRONMENT || 'production';
     this.samplingRate = options.samplingRate ?? parseFloat(process.env.AIVORY_SAMPLING_RATE || '1.0');
-    this.maxCaptureDepth = options.maxCaptureDepth ?? parseInt(process.env.AIVORY_MAX_DEPTH || '10', 10);
+    this.maxCaptureDepth = options.maxCaptureDepth ?? parseInt(process.env.AIVORY_MAX_DEPTH || '3', 10);
     this.maxStringLength = options.maxStringLength ?? parseInt(process.env.AIVORY_MAX_STRING_LENGTH || '1000', 10);
     this.maxCollectionSize = options.maxCollectionSize ?? parseInt(process.env.AIVORY_MAX_COLLECTION_SIZE || '100', 10);
     this.enableBreakpoints = options.enableBreakpoints ?? (process.env.AIVORY_ENABLE_BREAKPOINTS !== 'false');

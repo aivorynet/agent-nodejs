@@ -4,7 +4,7 @@
  * Usage:
  * ```javascript
  * // At the very beginning of your application
- * require('@aivory/monitor-agent-nodejs').init({
+ * require('@aivorynet/monitor-agent-nodejs').init({
  *   apiKey: 'your-api-key',
  *   environment: 'production'
  * });
@@ -14,7 +14,7 @@
 import { AgentConfig, ConfigOptions } from './config';
 import { ExceptionHandler } from './capture/exception-handler';
 import { InspectorManager } from './inspector/inspector-manager';
-import { BackendConnection } from './transport/backend-connection';
+import { AGENT_VERSION, BackendConnection } from './transport/backend-connection';
 
 let initialized = false;
 let config: AgentConfig;
@@ -38,7 +38,7 @@ export function init(options: ConfigOptions): void {
     return;
   }
 
-  console.log(`[AIVory Monitor] Initializing agent v1.0.0`);
+  console.log(`[AIVory Monitor] Initializing agent v${AGENT_VERSION}`);
   console.log(`[AIVory Monitor] Environment: ${config.environment}`);
 
   // Initialize backend connection
@@ -58,19 +58,21 @@ export function init(options: ConfigOptions): void {
   connection.connect();
 
   // Register cleanup (NOT on 'exit' - that's synchronous and kills pending I/O)
-  process.on('beforeExit', () => {
-    shutdown();
+  process.once('beforeExit', () => {
+    flush().then(shutdown);
   });
 
-  process.on('SIGTERM', () => {
-    shutdown();
-    process.exit(0);
-  });
-
-  process.on('SIGINT', () => {
-    shutdown();
-    process.exit(0);
-  });
+  // With another listener, the program has its own shutdown. The agent must not cut it off.
+  for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]] as const) {
+    process.on(signal, () => {
+      if (process.listenerCount(signal) === 1) {
+        flush().then(() => {
+          shutdown();
+          process.exit(code);
+        });
+      }
+    });
+  }
 
   initialized = true;
   console.log('[AIVory Monitor] Agent initialized successfully');
@@ -79,13 +81,28 @@ export function init(options: ConfigOptions): void {
 /**
  * Manually capture an exception.
  */
-export function captureException(error: Error, context?: Record<string, unknown>): void {
+export function captureException(error: unknown, context?: Record<string, unknown>): void {
   if (!initialized || !exceptionHandler) {
     console.warn('[AIVory Monitor] Agent not initialized');
     return;
   }
 
   exceptionHandler.capture(error, context);
+}
+
+/**
+ * Waits until each captured error is sent. Resolves to false when the time is over first.
+ */
+export async function flush(timeoutMs = 3000): Promise<boolean> {
+  if (!connection) {
+    return true;
+  }
+  const end = Date.now() + timeoutMs;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); });
+  await Promise.race([exceptionHandler?.settled(), timeout]);
+  clearTimeout(timer);
+  return connection.flush(Math.max(0, end - Date.now()));
 }
 
 /**
